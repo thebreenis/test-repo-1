@@ -19,7 +19,7 @@ using Gfw8Sharing;
 
 namespace Gfw8PopPuller {
  static class AppFiles {
-  internal const string Version = "0.1.29";
+  internal const string Version = "0.1.32";
   internal static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GFW8PopPuller");
   internal static readonly string DownloadsRoot = Path.Combine(Root, "Downloads");
   internal static readonly string HubUrl = "https://gfw8-pop-puller-hub.alec2dabreen.workers.dev";
@@ -184,6 +184,29 @@ namespace Gfw8PopPuller {
     expiry[pair.Key.ToString(CultureInfo.InvariantCulture)] = pair.Value.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
    string temporary = FilePath + ".tmp";
    File.WriteAllText(temporary, Wire.Json.Serialize(new { games = state.Games.OrderBy(x => x).ToArray(), expiryUtc = expiry, notified = state.Notified.OrderBy(x => x).ToArray() }));
+   if (File.Exists(FilePath)) File.Replace(temporary, FilePath, null);
+   else File.Move(temporary, FilePath);
+  }
+ }
+
+ static class PinnedGamesStore {
+  static readonly string FilePath = Path.Combine(AppFiles.Root, "pinned-games.json");
+  public static HashSet<int> Load() {
+   var games = new HashSet<int>();
+   if (!File.Exists(FilePath)) return games;
+   try {
+    var data = Wire.Map(Wire.Json.DeserializeObject(File.ReadAllText(FilePath)));
+    foreach (var raw in Wire.Get(data, "games") as object[] ?? new object[0]) {
+     int id = Convert.ToInt32(raw);
+     if (id >= 1 && id <= 108) games.Add(id);
+    }
+   } catch { return new HashSet<int>(); }
+   return games;
+  }
+  public static void Save(HashSet<int> games) {
+   AppFiles.PrivateDirectory(AppFiles.Root);
+   string temporary = FilePath + ".tmp";
+   File.WriteAllText(temporary, Wire.Json.Serialize(new { games = games.OrderBy(id => id).ToArray() }));
    if (File.Exists(FilePath)) File.Replace(temporary, FilePath, null);
    else File.Move(temporary, FilePath);
   }

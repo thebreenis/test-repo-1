@@ -188,6 +188,18 @@ namespace Gfw8PopPuller {
     return form.ShowDialog(owner) == DialogResult.Yes;
    }
   }
+  public static bool ConfirmBulk(Form owner, int count) {
+   using (var form = new MetroDialog("Download unowned pop.bins", new Size(560, 170))) {
+    var label = new Label { Text = "Request pop.bin for up to " + count + " available games you do not own? Existing valid pop.bin files will be kept. Requests are made one at a time.",
+     Location = new Point(20, 18), Size = new Size(520, 88) };
+    var cancel = new Button { Text = "Cancel", Location = new Point(270, 118), Width = 112, Height = 34,
+     BackColor = Color.FromArgb(48, 32, 57), ForeColor = Color.White, FlatStyle = FlatStyle.Flat, DialogResult = DialogResult.No };
+    var confirm = new Button { Text = "Download all", Location = new Point(390, 118), Width = 150, Height = 34,
+     BackColor = Color.FromArgb(0, 158, 171), ForeColor = Color.White, FlatStyle = FlatStyle.Flat, DialogResult = DialogResult.Yes };
+    form.Body.Controls.AddRange(new Control[] { label, cancel, confirm }); form.AcceptButton = cancel; form.CancelButton = cancel;
+    return form.ShowDialog(owner) == DialogResult.Yes;
+   }
+  }
  }
 
  sealed class GameItem {
@@ -196,6 +208,12 @@ namespace Gfw8PopPuller {
   public string Family;
   public Button Button;
   public int ProviderCount;
+ }
+
+ sealed class MetroMenuColors : ProfessionalColorTable {
+  public override Color ToolStripDropDownBackground { get { return Color.FromArgb(48, 32, 57); } }
+  public override Color MenuItemSelected { get { return Color.FromArgb(0, 127, 146); } }
+  public override Color MenuItemBorder { get { return Color.FromArgb(0, 158, 171); } }
  }
 
  enum PopRefreshDecision { Refresh, Confirm, Block }
@@ -224,6 +242,7 @@ namespace Gfw8PopPuller {
   readonly Dictionary<int,int> providerCounts = new Dictionary<int,int>();
   readonly Dictionary<int,string> lastSeen = LastSeenCache.Load();
   readonly WatchlistState watchlist = WatchlistStore.Load();
+  readonly HashSet<int> pinned = PinnedGamesStore.Load();
   readonly Queue<int> watchQueue = new Queue<int>();
   readonly HashSet<int> watchAttempted = new HashSet<int>();
   readonly RowStyle statusRowStyle = new RowStyle(SizeType.Absolute, 110);
@@ -238,15 +257,19 @@ namespace Gfw8PopPuller {
   readonly TextBox search = new TextBox();
   readonly FlowLayoutPanel gameList = new FlowLayoutPanel();
   readonly RichTextBox activity = new RichTextBox();
-  readonly Button getPop, openPopFolder, watchButton, scanButton, allButton, availableButton, unownedButton, onlyMineButton, codeButton, leaderboardButton;
+  readonly Button getPop, openPopFolder, watchButton, bulkButton, scanButton, allButton, availableButton, unownedButton, onlyMineButton, pinnedButton, codeButton, leaderboardButton;
   LeaderboardWindow leaderboardWindow;
   readonly NotifyIcon tray;
   readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
   readonly ToolTip tips = new ToolTip();
+  readonly ContextMenuStrip pinMenu = new ContextMenuStrip();
+  readonly ToolStripMenuItem pinMenuItem = new ToolStripMenuItem();
   readonly Button updateButton = new Button();
   int selectedGame;
   int activeUsers;
-  bool onlyAvailable, onlyUnowned, onlyMine, exiting, scanning, requesting, autoRequesting;
+  bool onlyAvailable, onlyUnowned, onlyMine, onlyPinned, exiting, scanning, requesting, autoRequesting, bulkDownloading, bulkCancelRequested, pendingInitialScan;
+  int contextGameId;
+  int bulkProcessed, bulkTotal;
   bool checkingUpdate, applyingUpdate;
   bool everConnected;
   PopPullerRelease availableUpdate;
@@ -278,6 +301,18 @@ namespace Gfw8PopPuller {
    StartPosition = FormStartPosition.CenterScreen; ClientSize = new Size(1280, 720); MinimumSize = new Size(1024, 576);
    using (var icon = Assembly.GetExecutingAssembly().GetManifestResourceStream("PopPuller.Icon"))
     Icon = icon == null ? Icon.ExtractAssociatedIcon(Application.ExecutablePath) : new Icon(icon);
+   pinMenu.BackColor = Panel; pinMenu.ForeColor = Color.White; pinMenu.ShowImageMargin = false;
+   pinMenu.Renderer = new ToolStripProfessionalRenderer(new MetroMenuColors());
+   pinMenuItem.ForeColor = Color.White; pinMenu.Items.Add(pinMenuItem);
+   pinMenu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
+    var source = pinMenu.SourceControl as Button;
+    if (source == null || !(source.Tag is int)) { e.Cancel = true; return; }
+    contextGameId = (int)source.Tag;
+    bool isPinned = pinned.Contains(contextGameId);
+    pinMenuItem.Text = isPinned ? "Unpin from top" : "Pin to top";
+    pinMenuItem.Checked = isPinned;
+   };
+   pinMenuItem.Click += delegate { if (contextGameId > 0) TogglePin(contextGameId); };
 
    var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Margin = new Padding(0) };
    root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -341,25 +376,34 @@ namespace Gfw8PopPuller {
    catalogue.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
    catalogue.RowStyles.Add(new RowStyle(SizeType.Absolute, 43));
    root.Controls.Add(catalogue, 0, 3);
-   var tools = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 7, RowCount = 1, Margin = new Padding(0) };
-   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 125));
+   var tools = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 9, RowCount = 1, Margin = new Padding(0) };
+   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
    tools.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 158));
-   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 75));
-   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
-   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
-   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
+   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 235));
+   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 135));
+   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 55));
+   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 80));
+   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 80));
+   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 80));
+   tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70));
    var title = new Label { Text = "Games", Dock = DockStyle.Fill, Font = new Font("Segoe UI Light", 22), TextAlign = ContentAlignment.MiddleLeft };
    tools.Controls.Add(title, 0, 0);
    search.Dock = DockStyle.Fill; search.BackColor = Panel; search.ForeColor = Color.White; search.BorderStyle = BorderStyle.FixedSingle;
    search.Margin = new Padding(5, 10, 8, 8); search.TextChanged += delegate { RenderGames(); };
    search.HandleCreated += delegate { SetSearchCue(search.Handle, "Search for a game..."); };
    tips.SetToolTip(search, "Search all 108 games"); tools.Controls.Add(search, 1, 0);
-   scanButton = Action("Scan My Licenses", Violet); scanButton.Click += async delegate { await Scan(); }; tools.Controls.Add(scanButton, 2, 0);
-   allButton = Action("All", Teal); allButton.Click += delegate { onlyAvailable = false; onlyUnowned = false; onlyMine = false; UpdateFilters(); RenderGames(); }; tools.Controls.Add(allButton, 3, 0);
-   availableButton = Action("Available", Panel); availableButton.Click += delegate { onlyAvailable = !onlyAvailable; if (!onlyAvailable) onlyUnowned = false; onlyMine = false; UpdateFilters(); RenderGames(); }; tools.Controls.Add(availableButton, 4, 0);
-   unownedButton = Action("Unowned", Panel); unownedButton.Click += delegate { onlyUnowned = !onlyUnowned; if (onlyUnowned) onlyAvailable = true; onlyMine = false; UpdateFilters(); RenderGames(); }; tools.Controls.Add(unownedButton, 5, 0);
-   onlyMineButton = Action("Only Mine", Panel); onlyMineButton.Click += delegate { onlyMine = !onlyMine; if (onlyMine) { onlyAvailable = false; onlyUnowned = false; } UpdateFilters(); RenderGames(); }; tools.Controls.Add(onlyMineButton, 6, 0);
+   bulkButton = Action("Download All Unowned Pop.bins", Teal);
+   bulkButton.TextAlign = ContentAlignment.MiddleCenter;
+   bulkButton.Padding = Padding.Empty;
+   bulkButton.AutoEllipsis = false;
+   bulkButton.Click += async delegate { if (bulkDownloading) { bulkCancelRequested = true; bulkButton.Text = "Stopping after current..."; } else await DownloadAllUnowned(); };
+   tools.Controls.Add(bulkButton, 2, 0);
+   scanButton = Action("Scan My Licenses", Violet); scanButton.Click += async delegate { await Scan(); }; tools.Controls.Add(scanButton, 3, 0);
+   allButton = Action("All", Teal); allButton.Click += delegate { onlyAvailable = false; onlyUnowned = false; onlyMine = false; onlyPinned = false; UpdateFilters(); RenderGames(); }; tools.Controls.Add(allButton, 4, 0);
+   availableButton = Action("Available", Panel); availableButton.Click += delegate { onlyAvailable = !onlyAvailable; if (!onlyAvailable) onlyUnowned = false; onlyMine = false; UpdateFilters(); RenderGames(); }; tools.Controls.Add(availableButton, 5, 0);
+   unownedButton = Action("Unowned", Panel); unownedButton.Click += delegate { onlyUnowned = !onlyUnowned; if (onlyUnowned) onlyAvailable = true; onlyMine = false; UpdateFilters(); RenderGames(); }; tools.Controls.Add(unownedButton, 6, 0);
+   onlyMineButton = Action("Only Mine", Panel); onlyMineButton.Click += delegate { onlyMine = !onlyMine; if (onlyMine) { onlyAvailable = false; onlyUnowned = false; } UpdateFilters(); RenderGames(); }; tools.Controls.Add(onlyMineButton, 7, 0);
+   pinnedButton = Action("Pinned", Panel); pinnedButton.Click += delegate { onlyPinned = !onlyPinned; UpdateFilters(); RenderGames(); }; tools.Controls.Add(pinnedButton, 8, 0);
    catalogue.Controls.Add(tools, 0, 0);
 
    gameList.Dock = DockStyle.Fill; gameList.AutoScroll = true; gameList.WrapContents = true; gameList.FlowDirection = FlowDirection.LeftToRight;
@@ -464,7 +508,7 @@ namespace Gfw8PopPuller {
     if (!trayStartup && preferences.Code.Length == 0) BeginInvoke((Action)SetCode);
    };
    FormClosing += delegate(object sender, FormClosingEventArgs e) { if (!exiting && preferences.CloseToTray && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
-   FormClosed += delegate { timer.Stop(); tray.Visible = false; tray.Dispose(); hub.Stop(); hub.Dispose(); };
+   FormClosed += delegate { timer.Stop(); tray.Visible = false; tray.Dispose(); pinMenu.Dispose(); hub.Stop(); hub.Dispose(); };
   }
 
   Panel StatusTile(string heading, Label value, Color color, string initial) {
@@ -536,13 +580,16 @@ namespace Gfw8PopPuller {
   }
   Button GameButton(GameItem game) {
    var button = new Button { Text = "●  " + game.Name, Height = 49, TextAlign = ContentAlignment.MiddleLeft, BackColor = Muted, ForeColor = Color.FromArgb(216, 203, 221), FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9), AutoEllipsis = false, Margin = new Padding(0, 0, 5, 5), Padding = new Padding(6, 0, 3, 0) };
+   button.Tag = game.Id; button.ContextMenuStrip = pinMenu;
    button.FlatAppearance.BorderSize = 0;
    button.Paint += delegate(object sender, PaintEventArgs e) {
-    if (game.ProviderCount < 1) return;
-    string label = "From " + game.ProviderCount + (game.ProviderCount == 1 ? " User" : " Users");
-    var box = new Rectangle(Math.Max(0, button.ClientSize.Width - 124), 27, 112, 17);
-    using (var font = new Font("Segoe UI", 8)) TextRenderer.DrawText(e.Graphics, label, font, box, Color.White,
-     TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+    if (game.ProviderCount > 0) {
+     string label = "From " + game.ProviderCount + (game.ProviderCount == 1 ? " User" : " Users");
+     var box = new Rectangle(Math.Max(0, button.ClientSize.Width - 124), 27, 112, 17);
+     using (var font = new Font("Segoe UI", 8)) TextRenderer.DrawText(e.Graphics, label, font, box, Color.White,
+      TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+    }
+    if (pinned.Contains(game.Id)) DrawPin(e.Graphics, button.ClientSize.Width - 27, 4);
    };
    button.Click += delegate { selectedGame = game.Id; selection.Text = game.Name + " · " + GameStatus(game.Id); RenderGames(); };
    return button;
@@ -550,6 +597,22 @@ namespace Gfw8PopPuller {
   void SizeGameButtons() {
    int width = Math.Max(140, (gameList.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 26) / 4);
    foreach (var game in games) game.Button.Width = width;
+  }
+  static void DrawPin(Graphics graphics, int x, int y) {
+   var saved = graphics.Save();
+   try {
+    graphics.SmoothingMode = SmoothingMode.AntiAlias;
+    graphics.TranslateTransform(x + 10, y + 10);
+    graphics.RotateTransform(35);
+    var head = new[] { new PointF(-5, -6), new PointF(5, -6), new PointF(3, -1), new PointF(2, 1), new PointF(-2, 1), new PointF(-3, -1) };
+    using (var fill = new SolidBrush(Color.FromArgb(255, 232, 166)))
+    using (var outline = new Pen(Color.FromArgb(78, 46, 38), 1))
+    using (var stem = new Pen(Color.FromArgb(255, 232, 166), 2)) {
+     graphics.FillPolygon(fill, head);
+     graphics.DrawPolygon(outline, head);
+     graphics.DrawLine(stem, 0, 1, 0, 9);
+    }
+   } finally { graphics.Restore(saved); }
   }
   string GameStatus(int id) {
    if (hub.IsOwned(id)) return "Your license";
@@ -565,29 +628,52 @@ namespace Gfw8PopPuller {
    string query = search.Text.Trim();
    foreach (Control control in gameList.Controls) tips.Hide(control);
    gameList.SuspendLayout(); gameList.Controls.Clear();
-   foreach (var game in games) {
+   foreach (var game in games.OrderBy(game => pinned.Contains(game.Id) ? 0 : 1)
+    .ThenBy(game => pinned.Contains(game.Id) ? game.Name : "", StringComparer.OrdinalIgnoreCase)) {
     bool lit = available.Contains(game.Id);
     bool owned = hub.IsOwned(game.Id);
-    if ((onlyAvailable && !lit) || (onlyUnowned && owned) || (onlyMine && !owned) || game.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0) continue;
+    if ((onlyAvailable && !lit) || (onlyUnowned && owned) || (onlyMine && !owned) || (onlyPinned && !pinned.Contains(game.Id)) || game.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0) continue;
     var button = game.Button;
     int count; game.ProviderCount = lit && providerCounts.TryGetValue(game.Id, out count) ? count : 0;
     bool tokenIssue = KnownTokenIssueGames.Contains(game.Id);
     button.BackColor = tokenIssue ? TokenIssueRed : owned ? Color.FromArgb(24, 91, 175) : lit ? Color.FromArgb(7, 93, 103) : lastSeen.ContainsKey(game.Id) ? Color.FromArgb(130, 69, 26) : Muted;
     button.ForeColor = tokenIssue || lit || owned ? Color.White : Color.FromArgb(210, 198, 215);
+    button.Padding = new Padding(6, 0, pinned.Contains(game.Id) ? 28 : 3, 0);
     button.Text = (watchlist.Games.Contains(game.Id) ? "★  " : tokenIssue ? "⚠  " : "●  ") + game.Name + Environment.NewLine + "    " + GameStatus(game.Id);
-    tips.SetToolTip(button, tokenIssue ? TokenIssueTooltip : game.Name + " — " + GameStatus(game.Id));
+    tips.SetToolTip(button, (tokenIssue ? TokenIssueTooltip : game.Name + " — " + GameStatus(game.Id)) + (pinned.Contains(game.Id) ? "\nPinned to top" : ""));
     button.FlatAppearance.BorderSize = game.Id == selectedGame ? 2 : 0;
     button.FlatAppearance.BorderColor = Color.FromArgb(255, 224, 149);
     gameList.Controls.Add(button);
     button.Invalidate();
    }
    SizeGameButtons(); gameList.ResumeLayout();
-   getPop.Enabled = selectedGame > 0 && available.Contains(selectedGame) && !requesting && !autoRequesting;
+   getPop.Enabled = selectedGame > 0 && available.Contains(selectedGame) && !requesting && !autoRequesting && !bulkDownloading;
    watchButton.Enabled = selectedGame > 0;
    watchButton.Text = selectedGame > 0 && watchlist.Games.Contains(selectedGame) ? "Unwatch" : "Watch";
    watchButton.BackColor = selectedGame > 0 && watchlist.Games.Contains(selectedGame) ? Violet : Panel;
+   UpdateBulkButton();
   }
-  void UpdateFilters() { allButton.BackColor = onlyAvailable || onlyMine ? Panel : Teal; availableButton.BackColor = onlyAvailable ? Teal : Panel; unownedButton.BackColor = onlyUnowned ? Teal : Panel; onlyMineButton.BackColor = onlyMine ? Teal : Panel; }
+  void UpdateBulkButton() {
+   if (bulkDownloading) {
+    bulkButton.Text = bulkCancelRequested ? "Stopping after current..." : "Stop after current (" + bulkProcessed + "/" + bulkTotal + ")";
+    bulkButton.Enabled = !bulkCancelRequested;
+   } else {
+    bulkButton.Text = "Download All Unowned Pop.bins";
+    bulkButton.Enabled = hub.Connected && !scanning && !requesting && !autoRequesting && games.Any(game => available.Contains(game.Id) && !hub.IsOwned(game.Id));
+   }
+  }
+  void UpdateFilters() { allButton.BackColor = onlyAvailable || onlyMine || onlyPinned ? Panel : Teal; availableButton.BackColor = onlyAvailable ? Teal : Panel; unownedButton.BackColor = onlyUnowned ? Teal : Panel; onlyMineButton.BackColor = onlyMine ? Teal : Panel; pinnedButton.BackColor = onlyPinned ? Teal : Panel; }
+  void TogglePin(int id) {
+   bool wasPinned = pinned.Contains(id);
+   if (wasPinned) pinned.Remove(id); else pinned.Add(id);
+   try { PinnedGamesStore.Save(pinned); }
+   catch (Exception e) {
+    if (wasPinned) pinned.Add(id); else pinned.Remove(id);
+    Log("Could not save pinned games: " + e.Message); return;
+   }
+   Log((wasPinned ? "Unpinned " : "Pinned ") + games.First(game => game.Id == id).Name + ".");
+   RenderGames();
+  }
   void UpdateRefresh() {
    if (!hub.Connected) { refresh.Text = "--:--"; return; }
    int seconds = Math.Max(0, (int)Math.Ceiling((hub.NextRefresh - DateTime.UtcNow).TotalSeconds));
@@ -662,7 +748,7 @@ namespace Gfw8PopPuller {
   }
   async Task InstallUpdate(bool resumeHidden) {
    if (availableUpdate == null || applyingUpdate) return;
-   if (scanning || requesting || autoRequesting) {
+   if (scanning || requesting || autoRequesting || bulkDownloading) {
     MetroDialog.ShowMessage(this, "Update available", "Please wait for the current receipt request or license scan to finish, then select Update again.");
     return;
    }
@@ -686,6 +772,7 @@ namespace Gfw8PopPuller {
     "A valid pop.bin file does not guarantee a valid token. For example, Pac-Man VAIO, Pac-Man Toshiba, and Pinball FX2 fail during token issuance. Only Microsoft can fix that issue.\r\n\r\n" +
     "Pop Puller scans Full and Trial game licenses available through Microsoft Store on this Windows profile. When you sign in to multiple Microsoft accounts in Store, their eligible games can appear together in one scan. Pop Puller cannot identify which account owns each game, so it shows them as one combined collection. An invite's first hub connection automatically starts a full 108-game scan. To include another account's games later, sign in to it through Microsoft Store, then select Scan My Licenses.\r\n\r\n" +
     "Watch a game to request a pop.bin automatically when it becomes available. Get pop.bin and Watchlist downloads are placed in the game's LocalState\\Microsoft.Xbox folder, even if the game is not installed yet. Pop Puller also keeps a copy in Downloads and notifies you when a watched pop expires. A failed request can be retried through another available contributor.\r\n\r\n" +
+    "Download all unowned pop.bins requests currently available games that your Store license scan does not show as yours. It keeps any existing valid pop.bin, requests the rest one at a time, and can be stopped after the current request. Right-click a game to pin or unpin it. Pinned games appear first in alphabetical order; the Pinned filter can be combined with the other filters.\r\n\r\n" +
     "Get pop.bin checks the current file first. If more than 20 hours remain, wait or delete it manually before requesting another. From 12 to 20 hours, Pop Puller asks whether you want a fresh one. With less than 12 hours left, it requests a fresh pop without a prompt.";
    using (var form = new MetroDialog("Help", new Size(760, 500))) {
     var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(20, 20, 20, 14) };
@@ -869,7 +956,8 @@ namespace Gfw8PopPuller {
    }
   }
   async Task Scan(bool automatic = false) {
-   if (scanning) return; scanning = true; scanButton.Enabled = false;
+   if (bulkDownloading) { if (automatic) pendingInitialScan = true; return; }
+   if (scanning) return; scanning = true; scanButton.Enabled = false; RenderGames();
    scanButton.Text = "Scanning 0/108";
    if (automatic) Log("Automatic first-connection license scan started.");
    try { await hub.ScanLicenses(row => Ui(() => {
@@ -882,7 +970,7 @@ namespace Gfw8PopPuller {
       Log("Store scan " + done + "/" + total + ": " + saved + " receipts returned, " + denied + " without receipts, " + errors + " errors.");
    })); }
    catch (Exception e) { Log((automatic ? "Automatic license scan stopped: " : "License scan stopped: ") + e.Message); }
-   finally { scanning = false; scanButton.Text = "Scan My Licenses"; scanButton.Enabled = true; }
+   finally { scanning = false; scanButton.Text = "Scan My Licenses"; scanButton.Enabled = !bulkDownloading; RenderGames(); var work = PumpWatchlist(); }
   }
   async Task<TimeSpan?> ExistingValidPop(int id) {
    string family = games.First(game => game.Id == id).Family;
@@ -911,7 +999,7 @@ namespace Gfw8PopPuller {
    return hours + (hours == 1 ? " hour" : " hours") + (minutes == 0 ? "" : " " + minutes + (minutes == 1 ? " minute" : " minutes"));
   }
   async Task RequestSelected() {
-   if (requesting || autoRequesting || selectedGame == 0) return;
+   if (requesting || autoRequesting || bulkDownloading || selectedGame == 0) return;
    requesting = true; getPop.Enabled = false;
    int id = selectedGame; string name = games.First(game => game.Id == id).Name;
    selection.Text = "Checking the current pop.bin for " + name + "…";
@@ -942,6 +1030,53 @@ namespace Gfw8PopPuller {
    catch (Exception e) { selection.Text = name + " · request failed"; Log("Could not download " + name + ": " + e.Message); }
    finally { requesting = false; RenderGames(); var work = PumpWatchlist(); }
   }
+  async Task DownloadAllUnowned() {
+   if (bulkDownloading || scanning || requesting || autoRequesting || !hub.Connected) return;
+   var candidates = games.Where(game => available.Contains(game.Id) && !hub.IsOwned(game.Id)).ToList();
+   if (candidates.Count == 0) { MetroDialog.ShowMessage(this, "Download unowned pop.bins", "There are no available unowned games to download."); return; }
+   if (!MetroDialog.ConfirmBulk(this, candidates.Count)) return;
+   if (bulkDownloading || scanning || requesting || autoRequesting || !hub.Connected) return;
+   bulkDownloading = true; bulkCancelRequested = false; bulkProcessed = 0; bulkTotal = candidates.Count;
+   scanButton.Enabled = false; RenderGames();
+   int downloaded = 0, kept = 0, unavailable = 0, failed = 0, placementFailed = 0;
+   Log("Downloading pop.bins for up to " + bulkTotal + " available unowned games, one at a time.");
+   try {
+    foreach (var game in candidates) {
+     if (bulkCancelRequested || !hub.Connected) break;
+     selection.Text = "Checking " + game.Name + " (" + (bulkProcessed + 1) + "/" + bulkTotal + ")…";
+     if (!available.Contains(game.Id) || hub.IsOwned(game.Id)) { unavailable++; bulkProcessed++; UpdateBulkButton(); continue; }
+     try {
+      TimeSpan? remaining = await ExistingValidPop(game.Id);
+      if (bulkCancelRequested || !hub.Connected) break;
+      if (remaining.HasValue) {
+       kept++;
+       Log("Kept existing " + game.Name + " pop.bin; " + RemainingText(remaining.Value) + " remain.");
+      } else if (!available.Contains(game.Id) || hub.IsOwned(game.Id)) {
+       unavailable++;
+      } else {
+       selection.Text = "Requesting " + game.Name + " (" + (bulkProcessed + 1) + "/" + bulkTotal + ")…";
+       var saved = await hub.Request(game.Id);
+       SaveWatchExpiry(game.Id, saved);
+       bool placed = Wire.Get(saved, "placed") is bool && (bool)Wire.Get(saved, "placed");
+       downloaded++;
+       if (!placed) placementFailed++;
+       Log(placed ? "Downloaded and placed " + game.Name + " in its game folder." : "Downloaded " + game.Name + "; game-folder placement needs attention.");
+      }
+     } catch (Exception e) {
+      failed++; Log("Could not download " + game.Name + ": " + e.Message);
+     }
+     bulkProcessed++; UpdateBulkButton();
+    }
+   } finally {
+    string result = "Bulk download " + (bulkCancelRequested ? "stopped" : hub.Connected ? "finished" : "interrupted by disconnection") + ": " + downloaded + " downloaded, " + kept + " already valid, " + unavailable + " no longer available or now owned, " + failed + " failed";
+    if (placementFailed > 0) result += ", " + placementFailed + " need game-folder placement";
+    selection.Text = result + "."; Log(result + ".");
+    bulkDownloading = false; bulkCancelRequested = false; bulkProcessed = 0; bulkTotal = 0;
+    scanButton.Enabled = !scanning; RenderGames();
+    if (pendingInitialScan) { pendingInitialScan = false; var scan = Scan(true); }
+    else { var work = PumpWatchlist(); }
+   }
+  }
   void ToggleWatch() {
    if (selectedGame == 0) return;
    int id = selectedGame;
@@ -970,7 +1105,7 @@ namespace Gfw8PopPuller {
    try { WatchlistStore.Save(watchlist); } catch (Exception e) { Log("Could not save Watchlist expiry: " + e.Message); }
   }
   async Task PumpWatchlist() {
-   if (autoRequesting || requesting || !hub.Connected) return;
+   if (autoRequesting || requesting || bulkDownloading || !hub.Connected) return;
    autoRequesting = true; RenderGames();
    try {
     while (watchQueue.Count > 0 && hub.Connected) {
